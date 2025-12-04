@@ -17,6 +17,8 @@ from megatron.core.transformer.moe.token_dispatcher import (
     MoEFlexTokenDispatcher,
     MoETokenDispatcher,
 )
+from megatron.core.transformer.moe.zero_expert import reassign_invalid_expert_indices_triton, \
+    zero_experts_compute_triton
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -28,6 +30,48 @@ try:
     HAVE_TE = True
 except ImportError:
     HAVE_TE = False
+
+
+def convert_expert_indices_to_routing(
+    expert_indices: torch.Tensor,
+    expert_scales: torch.Tensor,
+    num_experts: int,
+) -> tuple:
+    """Convert expert_indices and expert_scales to routing_map and probs tensors.
+
+    Uses efficient vectorized operations for maximum performance.
+
+    Args:
+        expert_indices: Tensor of shape [num_tokens, topk] with expert indices
+        expert_scales: Tensor of shape [num_tokens, topk] with expert scales/probabilities
+        num_experts: Total number of experts
+
+    Returns:
+        Tuple of (routing_map, probs) where:
+        - routing_map: Boolean tensor of shape [num_tokens, num_experts]
+        - probs: Float tensor of shape [num_tokens, num_experts]
+    """
+    num_tokens, topk = expert_indices.shape
+    device = expert_indices.device
+    dtype = expert_scales.dtype
+
+    # Create output tensors
+    routing_map = torch.zeros(num_tokens, num_experts, dtype=torch.bool, device=device)
+    probs = torch.zeros(num_tokens, num_experts, dtype=dtype, device=device)
+
+    # Create token indices for advanced indexing
+    token_indices = torch.arange(num_tokens, device=device).unsqueeze(1).expand(-1, topk)
+
+    # Flatten indices for advanced indexing
+    flat_token_indices = token_indices.reshape(-1)
+    flat_expert_indices = expert_indices.reshape(-1)
+    flat_expert_scales = expert_scales.reshape(-1)
+
+    # Use advanced indexing to set routing_map and probs
+    routing_map[flat_token_indices, flat_expert_indices] = True
+    probs[flat_token_indices, flat_expert_indices] = flat_expert_scales
+
+    return routing_map, probs
 
 
 @dataclass
@@ -77,6 +121,9 @@ class BaseMoELayer(MegatronModule, ABC):
         self.shared_experts = None
         self.token_dispatcher: Optional[MoETokenDispatcher] = None
         self.layer_number = layer_number
+        # Zero experts configuration
+        self.zero_expert_num = getattr(config, 'zero_expert_num', 0)
+        self.zero_expert_type = getattr(config, 'zero_expert_type', None)
 
     @abstractmethod
     def forward(self, hidden_states):
@@ -172,10 +219,37 @@ class MoELayer(BaseMoELayer):
         """
         residual = hidden_states
         probs, routing_map = self.router(hidden_states)
+        zero_expert_result = None
+        if self.zero_expert_num > 0 and self.zero_expert_type is not None:
+            # Convert boolean routing_map to indices format for zero_experts_compute
+            # routing_map is [num_tokens, num_experts + zero_expert_num] boolean mask
+            # We need to convert it to [num_tokens, topk] indices format
+            # Use topk to get the indices and probabilities
+            expert_scales, expert_indices = torch.topk(probs, self.config.moe_router_topk, dim=-1)
+
+            # Compute zero expert output before modifying routing
+            zero_expert_result, expert_indices, expert_scales = zero_experts_compute_triton(
+                expert_indices=expert_indices,
+                expert_scales=expert_scales,
+                num_experts=self.config.num_moe_experts,
+                zero_expert_type=self.zero_expert_type,
+                hidden_states=hidden_states,
+            )
+
+            # Reassign -1 values in expert_indices to available experts
+            expert_indices = reassign_invalid_expert_indices_triton(
+                expert_indices, self.config.num_moe_experts
+            )
+
+            # Convert expert_indices and expert_scales back to routing_map and probs format
+            routing_map, probs = convert_expert_indices_to_routing(
+                expert_indices, expert_scales, self.config.num_moe_experts
+            )
+
         hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
             hidden_states, routing_map, probs
         )
-        return hidden_states, probs, residual
+        return hidden_states, probs, residual, zero_expert_result
 
     def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         """Dispatches tokens to assigned expert ranks via communication.
@@ -245,12 +319,16 @@ class MoELayer(BaseMoELayer):
 
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states):
-            hidden_states, probs, residual = self.router_and_preprocess(hidden_states)
+            hidden_states, probs, residual, zero_expert_result = self.router_and_preprocess(hidden_states)
             dispatched_input, probs = self.dispatch(hidden_states, probs)
             output, shared_expert_output, mlp_bias = self.experts_compute(
                 dispatched_input, probs, residual
             )
             output = self.combine(output, shared_expert_output)
+
+            if zero_expert_result is not None and hidden_states.shape[0] > 0:
+                output = output + zero_expert_result
+
             return output, mlp_bias
 
         if self.moe_layer_recompute:

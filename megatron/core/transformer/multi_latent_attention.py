@@ -441,6 +441,9 @@ class MLASelfAttention(MultiLatentAttention):
             eps=self.config.layernorm_epsilon,
         )
 
+        self.mla_scale_q_lora = (config.hidden_size / config.q_lora_rank) ** 0.5
+        self.mla_scale_kv_lora = (config.hidden_size / config.kv_lora_rank) ** 0.5
+
     def get_query_key_value_tensors(
         self,
         hidden_states,
@@ -471,36 +474,11 @@ class MLASelfAttention(MultiLatentAttention):
 
         # rotary_pos_emb:[s, b, 1, 64]
         mscale = 1.0
-        rotary_pos_cos = None
-        rotary_pos_sin = None
-        packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
         if self.config.rope_type == "rope":
+            packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
             rotary_pos_emb = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
         else:
-            if self.config.apply_rope_fusion:
-                rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb.get_cached_cos_sin(
-                    rotary_seq_len, dtype=hidden_states.dtype, packed_seq=packed_seq
-                )
-                rotary_pos_emb = None
-                assert inference_context is None, "Inference with MLA RoPE fusion is not supported"
-                assert (
-                    fused_apply_mla_rope_for_q is not None
-                    and fused_apply_mla_rope_for_kv is not None
-                ), "Fused MLA RoPE apply is not imported successfully"
-            else:
-                rotary_pos_emb, mscale = self.rotary_pos_emb(rotary_seq_len, packed_seq=packed_seq)
-
-        if packed_seq_params is not None:
-            if packed_seq_params.cu_seqlens_q_padded is not None:
-                cu_seqlens_q = packed_seq_params.cu_seqlens_q_padded
-            else:
-                cu_seqlens_q = packed_seq_params.cu_seqlens_q
-            if packed_seq_params.cu_seqlens_kv_padded is not None:
-                cu_seqlens_kv = packed_seq_params.cu_seqlens_kv_padded
-            else:
-                cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
-        else:
-            cu_seqlens_q = cu_seqlens_kv = None
+            rotary_pos_emb, mscale = self.rotary_pos_emb(rotary_seq_len)
 
         # =========================================
         # QKV down projection and layernorm
@@ -521,6 +499,8 @@ class MLASelfAttention(MultiLatentAttention):
                 q_compressed = gather_from_tensor_model_parallel_region(q_compressed)
                 if self.config.sequence_parallel:
                     q_compressed = scatter_to_sequence_parallel_region(q_compressed)
+
+            q_compressed = self.q_layernorm(q_compressed)
         else:
             q_compressed = hidden_states
 
@@ -544,240 +524,111 @@ class MLASelfAttention(MultiLatentAttention):
             kv_compressed, k_pos_emb = torch.split(
                 kv_combined, [self.config.kv_lora_rank, self.config.qk_pos_emb_head_dim], dim=-1
             )
-            if (
-                parallel_state.get_tensor_model_parallel_world_size() > 1
-                and self.config.sequence_parallel
-            ):
+            if parallel_state.get_tensor_model_parallel_world_size() > 1:
                 # k_pos_emb: [s, b, qk_pos_emb_head_dim]
                 k_pos_emb = gather_from_sequence_parallel_region(k_pos_emb)
 
-        if packed_seq_params is not None:
-            # If sequence packing, TE expect [t, h, d] shaped qkv input.
-            # In Megatron-Core, the qkv shape is [t, 1, h, d].
-            # So we need to reshape qkv from [t, 1, h, d] to [t, h, d].
-            q_compressed = q_compressed.squeeze(1)
-            kv_compressed = kv_compressed.squeeze(1)
-            k_pos_emb = k_pos_emb.squeeze(1)
+        kv_compressed = self.kv_layernorm(kv_compressed)
 
         # =========================================
         # QKV up projection and RoPE apply
         # =========================================
-
-        def qkv_up_proj_and_rope_apply_for_cached_latent_kv(
-            q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb
-        ):
-            if self.config.q_lora_rank is not None:
-                # q_compressed: [num_tokens, q_lora_rank]
-                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-                q_compressed = self.q_layernorm(q_compressed)
-                q, _ = self.linear_q_up_proj(q_compressed)
-            else:
-                # q_compressed: [num_tokens, hidden_size]
-                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-                q, _ = self.linear_q_proj(q_compressed)
-
-            # q: [num_tokens, n, q_head_dim]
-            q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-
-            kv_compressed = self.kv_layernorm(kv_compressed)
-
-            # [num_tokens, qk_pos_emb_head_dim] -> [num_tokens, 1, qk_pos_emb_head_dim]
-            k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
-
-            q_no_pe, q_pos_emb = torch.split(
-                q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1
-            )
-
-            # Dynamic batching: use inference context methods
-            q_pos_emb = inference_context.apply_rotary_emb_query(
-                q_pos_emb,
-                rotary_pos_emb,
-                config=self.config,
-                cu_seqlens_q=cu_seqlens_q,
-                cp_group=self.model_comm_pgs.cp,
-                mscale=mscale,
-            )
-            # k_pos_emb:[num_tokens, 1, qk_pos_emb_head_dim]
-            k_pos_emb = inference_context.apply_rotary_emb_key(
-                k_pos_emb,
-                rotary_pos_emb,
-                config=self.config,
-                cp_group=self.model_comm_pgs.cp,
-                mscale=mscale,
-            )
-
-            # Create KV cache entry. It will the be the key vector in cache mla latents path
-            k_pos_emb_squeezed = k_pos_emb.squeeze(1)
-            kv_cached = torch.cat([kv_compressed, k_pos_emb_squeezed], dim=-1)
-
-            # Flag for whether to use absorption. We only use absorption
-            # when caching the latents and in decode-only mode
-            use_absorption = (
-                self.config.cache_mla_latents
-                and inference_context
-                and inference_context.is_decode_only()
-            )
-            # Compute query components. Multiply by up k if absorbing
-            q_content = (
-                torch.einsum("sbhd,hdk->sbhk", q_no_pe, self.up_k_weight)
-                if use_absorption
-                else q_no_pe
-            )
-            # Query: content + original positional (latent_dim + pos_dim)
-            query = torch.cat([q_content, q_pos_emb], dim=-1)
-
-            key = kv_cached
-            value = None
-
-            query = query.contiguous()
-            key = key.contiguous()
-
-            return query, key, value
-
         def qkv_up_proj_and_rope_apply(q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb):
-            """
-            Apply the up projection and RoPE to the query and key.
-            When sequence packing enabled, the input tensors adopt a packed shape of [t, ...];
-            otherwise, they maintain the unpacked shape [s, b, ...]. In subsequent code comments,
-            we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
-            """
             if self.config.q_lora_rank is not None:
-                # q_compressed: [num_tokens, q_lora_rank]
-                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-                q_compressed = self.q_layernorm(q_compressed)
                 q, _ = self.linear_q_up_proj(q_compressed)
             else:
-                # q_compressed: [num_tokens, hidden_size]
-                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
+                # hidden_states:[s, b, 2048], q: [s, b, n * 192]
                 q, _ = self.linear_q_proj(q_compressed)
 
-            # q: [num_tokens, n, q_head_dim]
-            q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
+            q_len, bsz, _ = q.size()
 
-            kv_compressed = self.kv_layernorm(kv_compressed)
+            # q: [s, b, n, 192]
+            q = q.view(q_len, bsz, self.num_attention_heads_per_partition, self.q_head_dim)
 
-            # kv: [num_tokens, n * (qk_head_dim + v_head_dim)]
+            # kv: [s, b, 2048]
+            kv_compressed = kv_compressed * self.mla_scale_kv_lora
             kv, _ = self.linear_kv_up_proj(kv_compressed)
 
-            # kv: [num_tokens, n, (qk_head_dim + v_head_dim)]
+            # kv: [s, b, n, 256]
             kv = kv.view(
-                *kv.size()[:-1],
+                q_len,
+                bsz,
                 self.num_attention_heads_per_partition,
                 self.config.qk_head_dim + self.config.v_head_dim,
             )
 
-            # [num_tokens, qk_pos_emb_head_dim] -> [num_tokens, 1, qk_pos_emb_head_dim]
-            k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
-
-            # todo add assert about fusions and caching
-            if self.config.apply_rope_fusion:
-                cp_rank = self.model_comm_pgs.cp.rank()
-                cp_size = self.model_comm_pgs.cp.size()
-                query = fused_apply_mla_rope_for_q(
-                    q,
-                    rotary_pos_cos,
-                    rotary_pos_sin,
-                    self.config.qk_head_dim,
-                    self.config.qk_pos_emb_head_dim,
-                    cu_seqlens_q,
-                    cp_rank,
-                    cp_size,
-                )
-                key, value = fused_apply_mla_rope_for_kv(
-                    kv,
-                    k_pos_emb,
-                    rotary_pos_cos,
-                    rotary_pos_sin,
-                    self.config.qk_pos_emb_head_dim,
-                    self.config.qk_head_dim,
-                    self.config.v_head_dim,
-                    cu_seqlens_kv,
-                    cp_rank,
-                    cp_size,
-                )
+            if inference_context is not None:
+                # add offset to the sequence start for inference
+                sequence_start = inference_context.sequence_len_offset
+                sequence_end = sequence_start + q_len
+                rotary_pos_emb = rotary_pos_emb[sequence_start:sequence_end]
             else:
-                q_len = q.size()[0]
-                if inference_context is not None:
-                    # add offset to the sequence start for inference
-                    sequence_start = inference_context.sequence_len_offset
-                    sequence_end = sequence_start + q_len
-                    rotary_pos_emb = rotary_pos_emb[sequence_start:sequence_end]
-                elif packed_seq_params is None or self.config.context_parallel_size == 1:
-                    # Shorten rotary_pos_emb to the sequence length when inference_params
-                    # is not provided. This makes sure we can run forward directly with
-                    # any sequence length. During training, the sequence length is always
-                    # the full rotary_pos_emb length, except for sequence packing + CP.
-                    # When sequence packing and context parallel are both enabled, the
-                    # position embedding will not split rotary_pos_emb, so it may exceed
-                    # the sequence length on this CP rank, but we need the full rotary_pos_emb
-                    # to cover the full sequence, so we do not shorten it here.
-                    rotary_pos_emb = rotary_pos_emb[0:q_len]
+                # Shorten rotary_pos_emb to the sequence length when inference_params
+                # is not provided. This makes sure we can run forward directly with
+                # any sequence length. During training, the sequence length is always
+                # the full rotary_pos_emb length.
+                rotary_pos_emb = rotary_pos_emb[0:q_len]
 
-                # q_no_pe: [num_tokens, n, qk_head_dim]
-                # q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
-                q_no_pe, q_pos_emb = torch.split(
-                    q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1
-                )
+            # [s, b, 64] -> [s, b, 1, 64]
+            k_pos_emb = torch.unsqueeze(k_pos_emb, 2)
 
-                # k_no_pe: [num_tokens, n, qk_head_dim]
-                # value: [num_tokens, n, v_head_dim]
-                k_no_pe, value = torch.split(
-                    kv, [self.config.qk_head_dim, self.config.v_head_dim], dim=-1
-                )
+            # q: [s, b, n, 128], q_pos_emb: [s, b, n, 64]
+            q_no_pe, q_pos_emb = torch.split(q, [self.config.qk_head_dim, self.config.qk_pos_emb_head_dim], dim=-1)
+            q_no_pe = q_no_pe * self.mla_scale_q_lora
+            q_pos_emb = q_pos_emb * self.mla_scale_q_lora
 
-                # q_pos_emb: [num_tokens, n, qk_pos_emb_head_dim]
-                q_pos_emb = apply_rotary_pos_emb(
-                    q_pos_emb,
-                    rotary_pos_emb,
-                    config=self.config,
-                    cu_seqlens=cu_seqlens_q,
-                    mscale=mscale,
-                    cp_group=self.model_comm_pgs.cp,
-                )
-                # k_pos_emb:[num_tokens, 1, qk_pos_emb_head_dim]
-                k_pos_emb = apply_rotary_pos_emb(
-                    k_pos_emb,
-                    rotary_pos_emb,
-                    config=self.config,
-                    cu_seqlens=cu_seqlens_kv,
-                    mscale=mscale,
-                    cp_group=self.model_comm_pgs.cp,
-                )
+            # k_no_pe: [s, b, n, 128], value: [s, b, n, 128]
+            k_no_pe, value = torch.split(kv, [self.config.qk_head_dim, self.config.v_head_dim], dim=-1)
 
-                # query: [num_tokens, n, (qk_head_dim + v_head_dim)]
-                query = torch.cat([q_no_pe, q_pos_emb], dim=-1)
+            if packed_seq_params is not None:
+                cu_seqlens_q = packed_seq_params.cu_seqlens_q
+                cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
+                q_pos_emb = q_pos_emb.squeeze(1)
+                k_pos_emb = k_pos_emb.squeeze(1)
+                q_no_pe = q_no_pe.squeeze(1)
+                k_no_pe = k_no_pe.squeeze(1)
+                value = value.squeeze(1)
+            else:
+                cu_seqlens_q = cu_seqlens_kv = None
 
-                # key: [num_tokens, n, (qk_head_dim + v_head_dim)]
-                if k_pos_emb.ndim == 4:
-                    k_pos_emb = k_pos_emb.expand(-1, -1, self.num_attention_heads_per_partition, -1)
-                else:
-                    assert k_pos_emb.ndim == 3
-                    k_pos_emb = k_pos_emb.expand(-1, self.num_attention_heads_per_partition, -1)
+            # q_pos_emb: [s, b, n, 64], k_pos_emb:[s, b, 1, 64]
+            q_pos_emb = apply_rotary_pos_emb(
+                q_pos_emb,
+                rotary_pos_emb,
+                config=self.config,
+                cu_seqlens=cu_seqlens_q,
+                mscale=mscale,
+            )
+            k_pos_emb = apply_rotary_pos_emb(
+                k_pos_emb,
+                rotary_pos_emb,
+                config=self.config,
+                cu_seqlens=cu_seqlens_kv,
+                mscale=mscale,
+            )
+
+            # query: [s, b, n, 192]
+            query = torch.cat([q_no_pe, q_pos_emb], dim=-1)
+            if packed_seq_params is not None:
+                k_pos_emb = k_pos_emb.expand(-1, self.num_attention_heads_per_partition, -1)
+                key = torch.cat([k_no_pe, k_pos_emb], dim=-1)
+            else:
+                # key: [s, b, n, 192]
+                k_pos_emb = k_pos_emb.expand(-1, -1, self.num_attention_heads_per_partition, -1)
                 key = torch.cat([k_no_pe, k_pos_emb], dim=-1)
 
             query = query.contiguous()
             key = key.contiguous()
             value = value.contiguous()
-
             return query, key, value
 
         if self.recompute_up_proj:
-            self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=self.config.fp8)
+            self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             query, key, value = self.qkv_up_checkpoint.checkpoint(
                 qkv_up_proj_and_rope_apply, q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb
             )
         else:
-            if self.cache_mla_latents:
-                assert (
-                    inference_context and not inference_context.is_static_batching()
-                ), "Caching MLA latents only works with dynamic backend inference"
-                query, key, value = qkv_up_proj_and_rope_apply_for_cached_latent_kv(
-                    q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb
-                )
-            else:
-                query, key, value = qkv_up_proj_and_rope_apply(
-                    q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb
-                )
+            query, key, value = qkv_up_proj_and_rope_apply(q_compressed, kv_compressed, k_pos_emb, rotary_pos_emb)
 
         return query, key, value
 

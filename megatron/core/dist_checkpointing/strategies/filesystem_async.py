@@ -387,13 +387,17 @@ class FileSystemWriterAsync(FileSystemWriter):
                         )
                     )
 
-                for write_item, tensor in tensor_data:
+                for i, (write_item, tensor) in enumerate(tensor_data):
                     assert tensor.is_cpu
+                    if i % 500 == 0:
+                        logger.debug(f'{local_proc_idx} progress: {i}/{len(tensor_data)} tensors written')
+
                     local_results.append(
                         _write_item(
                             *transform_list, stream, tensor, write_item, storage_key, **extra_kwargs
                         )
                     )
+                logger.debug(f'{local_proc_idx} finished writing all {len(tensor_data)} tensors')
 
                 if use_fsync:
                     if use_msc:
@@ -402,7 +406,7 @@ class FileSystemWriterAsync(FileSystemWriter):
                         os.fsync(stream.fileno())
             local_output = (local_proc_idx, local_results)
         except Exception as e:
-            logger.debug(f"{local_proc_idx} failed")
+            logger.error(f'{local_proc_idx} failed with exception: {e}', exc_info=True)
             local_output = (local_proc_idx, e)  # type: ignore[assignment]
 
         results_queue.put(local_output)

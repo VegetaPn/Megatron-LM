@@ -140,10 +140,16 @@ def _get_param_groups(
     params_key = list(params_map.keys())
     gathered_params_key = [None for _ in range(torch.distributed.get_world_size())]
     torch.distributed.all_gather_object(gathered_params_key, params_key)
+
+    # Collect all unique keys from all ranks
+    all_keys_set = set(params_key)
     for keys in gathered_params_key:
         for key in keys:
-            if key not in params_key:
-                params_key.append(key)
+            all_keys_set.add(key)
+
+    # Sort keys to ensure consistent ordering across all ranks
+    # This prevents different ranks from having different param_group orders
+    params_key = sorted(list(all_keys_set))
 
     param_groups = []
     for key in params_key:

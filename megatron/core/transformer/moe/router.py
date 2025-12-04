@@ -48,7 +48,7 @@ class Router(ABC, MegatronModule):
         # Initialize the gate weights.
         # TODO: Add support for GPU initialization, which requires updating the golden values.
         self.weight = torch.nn.Parameter(
-            torch.empty((self.config.num_moe_experts, self.config.hidden_size), dtype=torch.float32)
+            torch.empty((self.config.num_moe_experts + self.config.zero_expert_num, self.config.hidden_size), dtype=torch.float32)
         )
         # If calculate per token loss, we need to scale up moe aux loss by the number of tokens.
         # So we need to know if the model is configured to calculate per token loss.
@@ -146,11 +146,11 @@ class TopKRouter(Router):
         if self.enable_expert_bias:
             self.register_buffer(
                 'local_tokens_per_expert',
-                torch.zeros(self.config.num_moe_experts, dtype=torch.float32),
+                torch.zeros(self.config.num_moe_experts + self.config.zero_expert_num, dtype=torch.float32),
                 persistent=False,
             )
             self.register_buffer(
-                'expert_bias', torch.zeros(self.config.num_moe_experts, dtype=torch.float32)
+                'expert_bias', torch.zeros(self.config.num_moe_experts + self.config.zero_expert_num, dtype=torch.float32)
             )
         else:
             self.local_tokens_per_expert = None
@@ -398,7 +398,7 @@ class TopKRouter(Router):
                 with shape [num_tokens, num_experts].
         """
         seq_length, bsz = logits.shape[:2]
-        logits = logits.view(-1, self.config.num_moe_experts)
+        logits = logits.view(-1, self.config.num_moe_experts + self.config.zero_expert_num)
 
         # Apply Z-Loss
         logits = self.apply_z_loss(logits)
